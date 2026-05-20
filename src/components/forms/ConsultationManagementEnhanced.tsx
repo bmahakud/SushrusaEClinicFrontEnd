@@ -74,6 +74,7 @@ import {
 } from '@/components/ui/alert';
 import { Skeleton } from '@/components/ui/skeleton';
 import { useNavigate } from 'react-router-dom';
+import RazorpayPaymentModal from '@/components/modals/RazorpayPaymentModal';
 
 // Consultation Management Enhanced Component
 interface ConsultationManagementEnhancedProps {
@@ -113,6 +114,10 @@ const ConsultationManagementEnhanced = ({ isAssignedToClinic = true, clinicId }:
   const [upcomingConsultation, setUpcomingConsultation] = useState<Consultation | null>(null);
   const [shownPopupConsultations, setShownPopupConsultations] = useState<Set<string>>(new Set());
   const [isProcessingPopup, setIsProcessingPopup] = useState(false);
+
+  // Payment modal state
+  const [isPaymentModalOpen, setIsPaymentModalOpen] = useState(false);
+  const [selectedConsultationForPayment, setSelectedConsultationForPayment] = useState<Consultation | null>(null);
 
   // Load shown consultations from localStorage on mount
   useEffect(() => {
@@ -158,6 +163,7 @@ const ConsultationManagementEnhanced = ({ isAssignedToClinic = true, clinicId }:
         response = await adminConsultationApi.getAllConsultations(params);
       }
       setConsultations(response.results);
+      console.log('🚀 Fetched consultations:', response.results);
       setTotalConsultations(response.count);
     } catch (error) {
       console.error('Error fetching consultations:', error);
@@ -333,6 +339,10 @@ const ConsultationManagementEnhanced = ({ isAssignedToClinic = true, clinicId }:
         case 'cancel':
           // You would implement cancel consultation API call here
           toast.info('Cancel consultation functionality will be implemented');
+          break;
+        case 'pay':
+          setSelectedConsultationForPayment(consultation);
+          setIsPaymentModalOpen(true);
           break;
         default:
           break;
@@ -703,8 +713,17 @@ const ConsultationManagementEnhanced = ({ isAssignedToClinic = true, clinicId }:
                           </Badge>
                         </TableCell>
                         <TableCell>
-                          <Badge className={getPaymentStatusColor(consultation.is_paid)}>
-                            {consultation.is_paid ? 'Paid' : 'Pending'}
+                          <Badge 
+                            className={`${getPaymentStatusColor(consultation.is_paid)} ${!consultation.is_paid ? 'cursor-pointer hover:opacity-80' : ''}`}
+                            onClick={() => !consultation.is_paid && handleConsultationAction('pay', consultation)}
+                          >
+                            { (consultation.is_paid || consultation.payment_status?.toLowerCase() === 'paid') 
+                              ? `Paid (${consultation.payment_method?.toLowerCase() === 'cash' ? 'CASH' : 
+                                 (['card', 'upi', 'net_banking', 'wallet', 'online'].includes(consultation.payment_method?.toLowerCase() || '') || consultation.consultation_type === 'video_call') ? 'ONLINE' : 
+                                 'CASH'})` 
+                              : 'Pending' 
+                            }
+                            {!consultation.is_paid && <DollarSign className="w-3 h-3 ml-1" />}
                           </Badge>
                         </TableCell>
                         <TableCell>
@@ -739,6 +758,13 @@ const ConsultationManagementEnhanced = ({ isAssignedToClinic = true, clinicId }:
                                     <AlertTriangle className="w-4 h-4 mr-2" />
                                     Cancel
                                   </DropdownMenuItem>
+
+                                  {!consultation.is_paid && (
+                                    <DropdownMenuItem onClick={() => handleConsultationAction('pay', consultation)}>
+                                      <DollarSign className="w-4 h-4 mr-2 text-[#E17726]" />
+                                      Confirm Payment
+                                    </DropdownMenuItem>
+                                  )}
                                 </>
                               )}
 
@@ -1009,6 +1035,16 @@ const ConsultationManagementEnhanced = ({ isAssignedToClinic = true, clinicId }:
           </div>
         </DialogContent>
       </Dialog>
+      {/* Payment Modal */}
+      <RazorpayPaymentModal 
+        isOpen={isPaymentModalOpen}
+        onClose={() => setIsPaymentModalOpen(false)}
+        consultation={selectedConsultationForPayment}
+        onSuccess={() => {
+          fetchConsultations();
+          fetchConsultationStats();
+        }}
+      />
     </div>
   );
 };

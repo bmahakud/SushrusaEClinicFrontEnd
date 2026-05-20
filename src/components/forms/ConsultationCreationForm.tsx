@@ -8,7 +8,7 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { Calendar } from '@/components/ui/calendar';
 import { Badge } from '@/components/ui/badge';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog';
-import { ChevronRight, CalendarIcon, Clock, User, Stethoscope, CheckCircle, ArrowRight, ArrowLeft, Search, Phone, Star, Timer, DollarSign, FileText, X, Video, Users, Plus } from 'lucide-react';
+import { ChevronRight, CalendarIcon, Clock, User, Stethoscope, CheckCircle, ArrowRight, ArrowLeft, Search, Phone, Star, Timer, DollarSign, FileText, X, Video, Users, Plus, CreditCard, Smartphone, Banknote, AlertCircle, Loader2, ShieldCheck } from 'lucide-react';
 import { format } from 'date-fns';
 import { cn } from '@/lib/utils';
 import { debounce } from 'lodash';
@@ -16,8 +16,9 @@ import { toast } from 'sonner';
 import { useNavigate } from 'react-router-dom';
 
 // --- Restored Original API and Type Imports ---
-import { adminPatientApi, doctorApi, superAdminApi, PatientProfile, DoctorProfile, EClinic, createConsultation, calculateAvailableSlots, adminConsultationApi } from '@/lib/api';
+import { adminPatientApi, doctorApi, superAdminApi, PatientProfile, DoctorProfile, EClinic, createConsultation, calculateAvailableSlots, adminConsultationApi, extractErrorMessage } from '@/lib/api';
 import { api } from '@/lib/utils';
+import { razorpayService } from '@/services/razorpayService';
 
 // --- Restored Original Type Definition for Slots ---
 // This defines the structure of a slot object after being processed for the frontend.
@@ -66,15 +67,15 @@ const SuccessModal = ({ isOpen, onClose, patientName, doctorName, appointmentTim
   // Check if consultation time is now or within 15 minutes
   const isConsultationTimeNow = () => {
     if (!consultation?.scheduled_date || !consultation?.scheduled_time) return false;
-    
+
     const now = new Date();
     const consultationDate = new Date(consultation.scheduled_date);
     const [hours, minutes] = consultation.scheduled_time.split(':');
     consultationDate.setHours(parseInt(hours), parseInt(minutes), 0, 0);
-    
+
     const timeDiff = consultationDate.getTime() - now.getTime();
     const minutesDiff = timeDiff / (1000 * 60);
-    
+
     // Return true if consultation is within 15 minutes (before or after)
     return Math.abs(minutesDiff) <= 15;
   };
@@ -98,7 +99,7 @@ const SuccessModal = ({ isOpen, onClose, patientName, doctorName, appointmentTim
         </div>
         <h2 className="text-3xl font-bold text-slate-800">Success!</h2>
         <p className="mt-2 text-slate-600">The consultation has been scheduled.</p>
-        
+
         {canJoinMeeting && (
           <div className="mt-4 p-4 bg-blue-50 border border-blue-200 rounded-xl">
             <div className="flex items-center justify-center mb-2">
@@ -106,7 +107,7 @@ const SuccessModal = ({ isOpen, onClose, patientName, doctorName, appointmentTim
               <span className="text-blue-800 font-semibold">Consultation Time!</span>
             </div>
             <p className="text-blue-700 text-sm mb-3">Your consultation is scheduled to start now. Click below to join the meeting.</p>
-            <Button 
+            <Button
               onClick={handleJoinMeeting}
               className="w-full h-12 text-lg bg-blue-600 hover:bg-blue-700 text-white transition-transform hover:scale-105 active:scale-100"
             >
@@ -115,7 +116,7 @@ const SuccessModal = ({ isOpen, onClose, patientName, doctorName, appointmentTim
             </Button>
           </div>
         )}
-        
+
         <div className="mt-6 space-y-3 rounded-xl bg-slate-100/70 p-4 text-left">
           <div className="flex items-center">
             <User className="mr-3 h-5 w-5 text-orange-500" />
@@ -130,19 +131,19 @@ const SuccessModal = ({ isOpen, onClose, patientName, doctorName, appointmentTim
             <span className="font-medium text-slate-700">{appointmentTime}</span>
           </div>
         </div>
-        
+
         <div className="mt-6 flex gap-3">
           {canJoinMeeting ? (
             <>
-              <Button 
+              <Button
                 onClick={handleJoinMeeting}
                 className="flex-1 h-12 text-lg bg-blue-600 hover:bg-blue-700 text-white transition-transform hover:scale-105 active:scale-100"
               >
                 <Video className="h-4 w-4 mr-2" />
                 Join Meeting
               </Button>
-              <Button 
-                onClick={onClose} 
+              <Button
+                onClick={onClose}
                 variant="outline"
                 className="flex-1 h-12 text-lg border-orange-500 text-orange-500 hover:bg-orange-50 transition-transform hover:scale-105 active:scale-100"
               >
@@ -150,8 +151,8 @@ const SuccessModal = ({ isOpen, onClose, patientName, doctorName, appointmentTim
               </Button>
             </>
           ) : (
-            <Button 
-              onClick={onClose} 
+            <Button
+              onClick={onClose}
               className="w-full h-12 text-lg bg-orange-500 hover:bg-orange-600 transition-transform hover:scale-105 active:scale-100"
             >
               Done
@@ -188,6 +189,9 @@ const BASIC_COMPLAINTS: string[] = [
 ];
 
 
+// Payment status type
+type PaymentStatus = 'idle' | 'loading' | 'popup' | 'verifying' | 'success' | 'failed' | 'cancelled';
+
 // --- Main Component ---
 const NewConsultationPage = ({ onClose, assignedClinicId }: { onClose: () => void; assignedClinicId?: string }) => {
   console.log('🚀 NewConsultationPage props:', { assignedClinicId });
@@ -212,7 +216,11 @@ const NewConsultationPage = ({ onClose, assignedClinicId }: { onClose: () => voi
   const [generatedReceipt, setGeneratedReceipt] = useState<any>(null);
   const [createdConsultation, setCreatedConsultation] = useState<any>(null);
   const [meetingLink, setMeetingLink] = useState<string>('');
-  
+  // Payment gateway state
+  const [paymentStatus, setPaymentStatus] = useState<PaymentStatus>('idle');
+  const [paymentError, setPaymentError] = useState<string | null>(null);
+  const [paymentVerified, setPaymentVerified] = useState(false);
+
   // UI State
   const [selectedPatient, setSelectedPatient] = useState<PatientProfile | null>(null);
   const [selectedDoctor, setSelectedDoctor] = useState<DoctorProfile | null>(null);
@@ -224,7 +232,7 @@ const NewConsultationPage = ({ onClose, assignedClinicId }: { onClose: () => voi
   const [doctorOptions, setDoctorOptions] = useState<DoctorProfile[]>([]);
   const [doctorSlots, setDoctorSlots] = useState<DoctorSlotFrontend[]>([]);
   const [slotLoading, setSlotLoading] = useState(false);
-  
+
   // Pagination state
   const [patientPage, setPatientPage] = useState(1);
   const [doctorPage, setDoctorPage] = useState(1);
@@ -233,18 +241,18 @@ const NewConsultationPage = ({ onClose, assignedClinicId }: { onClose: () => voi
   const [loadingMorePatients, setLoadingMorePatients] = useState(false);
   const [loadingMoreDoctors, setLoadingMoreDoctors] = useState(false);
   const [searchingPatients, setSearchingPatients] = useState(false);
-  
+
   // --- Restored Original API Logic ---
 
   const debouncedPatientSearch = useMemo(() => debounce(async (query: string) => {
     try {
       console.log("🔍 Patient search query:", query);
       setSearchingPatients(true);
-      
+
       // Reset pagination when search query changes
       setPatientPage(1);
       setPatientHasMore(true);
-      
+
       if (!query) {
         // Load patients with pagination
         console.log("📋 Loading all patients (no search query)");
@@ -254,39 +262,39 @@ const NewConsultationPage = ({ onClose, assignedClinicId }: { onClose: () => voi
         setPatientHasMore(res?.count ? res.results.length < res.count : false);
         return;
       }
-      
+
       // For search queries, use the getPatients API with search parameter
       // This supports searching by name, phone number, and other fields
       console.log("🔍 Searching patients with query:", query);
-      
+
       // Try the main search first
-      let results = await adminPatientApi.getPatients({ 
-        page: 1, 
+      let results = await adminPatientApi.getPatients({
+        page: 1,
         page_size: 50, // Get more results for search
-        search: query 
+        search: query
       });
       console.log("🔍 Search results:", results);
-      
+
       // If no results and query looks like a phone number, try alternative search
       if ((!results?.results || results.results.length === 0) && /^\d+$/.test(query.replace(/\s+/g, ''))) {
         console.log("📱 Query looks like phone number, trying alternative search");
-        
+
         // Try searching with cleaned phone number (remove spaces, dashes, etc.)
         const cleanQuery = query.replace(/[\s\-\(\)\+]/g, '');
         console.log("📱 Cleaned phone query:", cleanQuery);
-        
-        const altResults = await adminPatientApi.getPatients({ 
-          page: 1, 
+
+        const altResults = await adminPatientApi.getPatients({
+          page: 1,
           page_size: 50,
-          search: cleanQuery 
+          search: cleanQuery
         });
         console.log("📱 Alternative search results:", altResults);
-        
+
         if (altResults?.results && altResults.results.length > 0) {
           results = altResults;
         }
       }
-      
+
       setPatientOptions(Array.isArray(results?.results) ? results.results : []);
       setPatientHasMore(false); // Search results don't need pagination
     } catch (e) {
@@ -303,7 +311,7 @@ const NewConsultationPage = ({ onClose, assignedClinicId }: { onClose: () => voi
       // Reset pagination when search query changes
       setDoctorPage(1);
       setDoctorHasMore(true);
-      
+
       if (!query) {
         // Load doctors with pagination
         const res = await doctorApi.getDoctors({ page: 1, page_size: 20 });
@@ -327,12 +335,12 @@ const NewConsultationPage = ({ onClose, assignedClinicId }: { onClose: () => voi
   // Load more patients function
   const loadMorePatients = async () => {
     if (loadingMorePatients || !patientHasMore || patientSearch) return; // Don't load more during search
-    
+
     try {
       setLoadingMorePatients(true);
       const nextPage = patientPage + 1;
       const res = await adminPatientApi.getPatients({ page: nextPage, page_size: 20 });
-      
+
       if (Array.isArray(res?.results) && res.results.length > 0) {
         setPatientOptions(prev => [...prev, ...res.results]);
         setPatientPage(nextPage);
@@ -351,12 +359,12 @@ const NewConsultationPage = ({ onClose, assignedClinicId }: { onClose: () => voi
   // Load more doctors function
   const loadMoreDoctors = async () => {
     if (loadingMoreDoctors || !doctorHasMore || doctorSearch) return; // Don't load more during search
-    
+
     try {
       setLoadingMoreDoctors(true);
       const nextPage = doctorPage + 1;
       const res = await doctorApi.getDoctors({ page: nextPage, page_size: 20 });
-      
+
       if (Array.isArray(res?.results) && res.results.length > 0) {
         setDoctorOptions(prev => [...prev, ...res.results]);
         setDoctorPage(nextPage);
@@ -376,7 +384,7 @@ const NewConsultationPage = ({ onClose, assignedClinicId }: { onClose: () => voi
     console.log('🚀 fetchAvailableSlots called with date:', date);
     console.log('🚀 selectedDoctor:', selectedDoctor);
     console.log('🚀 selectedClinic:', selectedClinic);
-    
+
     if (!selectedDoctor || !selectedClinic) {
       console.log('🚀 Early return - missing doctor or clinic');
       return;
@@ -392,21 +400,21 @@ const NewConsultationPage = ({ onClose, assignedClinicId }: { onClose: () => voi
         clinic_id: assignedClinicId,
         date: formattedDate,
       });
-      
+
       console.log('🚀 About to call calculateAvailableSlots with:', {
         doctor_id: selectedDoctor.user,
         clinic_id: assignedClinicId,
         date: formattedDate,
       });
-      
+
       const result = await calculateAvailableSlots({
         doctor_id: selectedDoctor.user,
         date: formattedDate,
         clinic_id: assignedClinicId, // Use the admin's assigned clinic ID
       });
-      
+
       console.log('🚀 calculateAvailableSlots result:', result);
-      
+
       const frontendSlots: DoctorSlotFrontend[] = result.slots.map((slot: any) => ({
         id: -1, // Temporary ID for calculated slots
         doctor: selectedDoctor.user.toString(),
@@ -421,7 +429,7 @@ const NewConsultationPage = ({ onClose, assignedClinicId }: { onClose: () => voi
         booked_clinic_id: slot.booked_clinic_id,
         booked_in_different_clinic: slot.booked_in_different_clinic,
       }));
-      
+
       setDoctorSlots(frontendSlots);
       setFormData(prev => ({ ...prev, duration: result.clinic_duration.toString() }));
     } catch (error) {
@@ -437,7 +445,7 @@ const NewConsultationPage = ({ onClose, assignedClinicId }: { onClose: () => voi
 
   useEffect(() => { debouncedPatientSearch(patientSearch); }, [patientSearch, debouncedPatientSearch]);
   useEffect(() => { debouncedDoctorSearch(doctorSearch); }, [doctorSearch, debouncedDoctorSearch]);
-  
+
   // Load initial data when component mounts
   useEffect(() => {
     console.log('🚀 Component mounted - loading initial data');
@@ -447,7 +455,7 @@ const NewConsultationPage = ({ onClose, assignedClinicId }: { onClose: () => voi
     // Load initial doctors
     console.log('🚀 Loading initial doctors...');
     debouncedDoctorSearch('');
-    
+
     // Load default clinic
     const loadDefaultClinic = async () => {
       try {
@@ -469,7 +477,7 @@ const NewConsultationPage = ({ onClose, assignedClinicId }: { onClose: () => voi
         setSelectedClinic({ id: 'CLI002', name: 'Default Clinic' } as EClinic);
       }
     };
-    
+
     loadDefaultClinic();
   }, [debouncedPatientSearch, debouncedDoctorSearch]);
 
@@ -480,7 +488,7 @@ const NewConsultationPage = ({ onClose, assignedClinicId }: { onClose: () => voi
       consultationDate: formData.consultationDate,
       allConditionsMet: !!(selectedDoctor && selectedClinic && formData.consultationDate)
     });
-    
+
     if (selectedDoctor && selectedClinic && formData.consultationDate) {
       console.log('🚀 All conditions met, fetching slots...');
       fetchAvailableSlots(formData.consultationDate);
@@ -502,21 +510,31 @@ const NewConsultationPage = ({ onClose, assignedClinicId }: { onClose: () => voi
   };
 
   const handlePatientSelect = (patient: PatientProfile) => {
+    console.log('🚀 handlePatientSelect called with patient:', patient);
     setSelectedPatient(patient);
-    setFormData(prev => ({ ...prev, patientId: patient.id }));
-    setPatientSearch(patient.user_name);
+    // Use patient.user (user_id like "PAT002")
+    // Fallback to patient.id if user is missing (some serializers might name it differently)
+    const patientIdentifier = (patient.user || patient.id).toString();
+    console.log('🚀 Selected patient identifier:', patientIdentifier);
+    setFormData(prev => ({ ...prev, patientId: patientIdentifier }));
+    setPatientSearch(patient.user_name || "");
     setPatientOptions([]);
   };
 
   const handleDoctorSelect = (doctor: DoctorProfile) => {
+    console.log('🚀 handleDoctorSelect called with doctor:', doctor);
     setSelectedDoctor(doctor);
-    setFormData(prev => ({ 
-      ...prev, 
-      doctorId: doctor.user,
-      consultationFee: doctor.consultation_fee.toString(), // Auto-set consultation fee from doctor
-      duration: (doctor.consultation_duration || 5).toString() // Auto-set consultation duration from doctor
+    // Use doctor.user (user_id like "DOC019")
+    // Fallback to doctor.id if user is missing
+    const doctorIdentifier = (doctor.user || doctor.id).toString();
+    console.log('🚀 Selected doctor identifier:', doctorIdentifier);
+    setFormData(prev => ({
+      ...prev,
+      doctorId: doctorIdentifier,
+      consultationFee: doctor.consultation_fee.toString(),
+      duration: (doctor.consultation_duration || 5).toString()
     }));
-    setDoctorSearch(doctor.user_name);
+    setDoctorSearch(doctor.user_name || "");
     setDoctorOptions([]);
   };
 
@@ -536,7 +554,16 @@ const NewConsultationPage = ({ onClose, assignedClinicId }: { onClose: () => voi
     }
     try {
       setIsSubmitting(true);
-      
+      setPaymentError(null);
+
+      // Basic amount validation for online payments
+      const feeNum = parseFloat(formData.consultationFee) || 0;
+      if (formData.paymentMethod !== 'cash' && feeNum < 1) {
+        toast.error('Online payments must be at least ₹1.00. Please adjust the fee or use Cash payment.');
+        setIsSubmitting(false);
+        return;
+      }
+
       const consultationData = {
         patient: formData.patientId,
         doctor: formData.doctorId,
@@ -547,73 +574,157 @@ const NewConsultationPage = ({ onClose, assignedClinicId }: { onClose: () => voi
         chief_complaint: formData.chiefComplaint,
         symptoms: formData.symptoms,
         consultation_fee: parseFloat(formData.consultationFee) || 0,
-        clinic_id: assignedClinicId || 'CLI002', // Use the assigned clinic ID or fallback
+        clinic_id: assignedClinicId || 'CLI002',
         payment_method: formData.paymentMethod,
         payment_status: formData.paymentMethod === 'cash' ? 'paid' : 'pending',
       };
 
       console.log('🚀 Creating consultation with data:', consultationData);
-      console.log('🚀 Clinic ID being used:', assignedClinicId || 'CLI002');
-      console.log('🚀 selectedClinic.id:', selectedClinic?.id);
-      
-      // Use the dynamic consultation creation endpoint that doesn't require slot_id
+
+      if (!consultationData.patient) {
+        console.error('❌ CRITICAL ERROR: patientId is missing right before API call!', {
+          formData_patientId: formData.patientId,
+          selectedPatient: selectedPatient
+        });
+        toast.error('Internal Error: Patient selection lost. Please re-select the patient.');
+        setIsSubmitting(false);
+        return;
+      }
+
+      if (!consultationData.doctor) {
+        console.error('❌ CRITICAL ERROR: doctorId is missing right before API call!', {
+          formData_doctorId: formData.doctorId,
+          selectedDoctor: selectedDoctor
+        });
+        toast.error('Internal Error: Doctor selection lost. Please re-select the doctor.');
+        setIsSubmitting(false);
+        return;
+      }
+
+      // Step 1: Create consultation on backend
       const response = await api.post('/api/consultations/create-dynamic/', consultationData);
       const consultation = response.data.data;
       console.log('Consultation created:', consultation);
-      
-      // Store consultation data and meeting link
+
       setCreatedConsultation(consultation);
       setMeetingLink(consultation.doctor_meeting_link || '');
-      
-      // Generate receipt if cash payment
+
+      // Step 2: Handle payment based on method
       if (formData.paymentMethod === 'cash') {
+        // Cash: generate receipt immediately
         try {
           const receipt = await adminConsultationApi.generateReceipt(consultation.id);
-          console.log('Receipt generated:', receipt);
           setGeneratedReceipt(receipt);
           setShowReceiptModal(true);
-          toast.success(`Consultation created and receipt generated (${receipt.receipt_number})`);
+          toast.success(`Consultation scheduled & receipt generated (${receipt.receipt_number})`);
         } catch (receiptError) {
           console.error('Failed to generate receipt:', receiptError);
-          toast.success('Consultation created successfully (receipt generation failed)');
+          toast.success('Consultation created successfully');
           setShowSuccessModal(true);
         }
+        resetForm();
+      } else if (formData.paymentMethod === 'online' || formData.paymentMethod === 'razorpay') {
+        // Online: move to payment step and trigger Razorpay
+        setCurrentStep(5);
+        await triggerRazorpayPayment(consultation);
       } else {
-        toast.success('Consultation created successfully');
-        setShowSuccessModal(true);
+        // Card / UPI: move to payment step
+        setCurrentStep(5);
+        await triggerRazorpayPayment(consultation);
       }
-      
-      // Reset form
-      setFormData({
-        patientId: '',
-        doctorId: '',
-        clinicId: assignedClinicId || 'CLI002',
-        consultationType: 'video_call',
-        consultationDate: undefined,
-        selectedSlot: null,
-        duration: '5', // Default to 5 minutes
-        chiefComplaint: '',
-        symptoms: '',
-        consultationFee: '',
-        paymentMethod: 'cash',
-      });
-      setSelectedPatient(null);
-      setSelectedDoctor(null);
-      setCurrentStep(1);
+
     } catch (error) {
+      const msg = extractErrorMessage(error);
       console.error('Failed to create consultation:', error);
-      toast.error('Failed to create consultation. Please try again.');
+      toast.error(msg || 'Failed to create consultation. Please try again.');
     } finally {
       setIsSubmitting(false);
     }
   };
 
+  // Trigger Razorpay payment for a created consultation
+  const triggerRazorpayPayment = async (consultation: any) => {
+    try {
+      setPaymentStatus('loading');
+      setPaymentError(null);
+
+      const fee = parseFloat(formData.consultationFee) || 0;
+
+      const verifyResponse = await razorpayService.initiatePayment(
+        {
+          amount: fee,
+          currency: 'INR',
+          consultation_id: consultation.id,
+          description: `Consultation with ${consultation.doctor_name || 'Doctor'} on ${consultation.scheduled_date}`,
+        },
+        {
+          name: selectedPatient?.user_name || consultation.patient_name || '',
+          email: (selectedPatient as any)?.user_email || '',
+          contact: selectedPatient?.user_phone || '',
+        },
+        (status) => setPaymentStatus(status)
+      );
+
+      // Payment successful
+      setPaymentVerified(true);
+      setPaymentStatus('success');
+      toast.success('Payment successful! Consultation confirmed.');
+
+      // Generate receipt after online payment too
+      try {
+        const receipt = await adminConsultationApi.generateReceipt(consultation.id);
+        setGeneratedReceipt(receipt);
+        setTimeout(() => {
+          setShowReceiptModal(true);
+        }, 1500);
+      } catch (rErr) {
+        console.error('Receipt error:', rErr);
+      }
+
+      resetForm();
+    } catch (err: any) {
+      const msg = extractErrorMessage(err);
+      if (msg === 'Payment cancelled by user') {
+        setPaymentStatus('cancelled');
+        setPaymentError('Payment was cancelled. You can retry or choose a different method.');
+        toast.warning('Payment cancelled. The consultation has been created but payment is pending.');
+      } else {
+        setPaymentStatus('failed');
+        setPaymentError(msg || 'Payment failed. Please retry or contact support.');
+        toast.error(msg || 'Payment failed. Consultation created but payment pending.');
+      }
+    }
+  };
+
+  const resetForm = () => {
+    setFormData({
+      patientId: '',
+      doctorId: '',
+      clinicId: assignedClinicId || 'CLI002',
+      consultationType: 'video_call',
+      consultationDate: undefined,
+      selectedSlot: null,
+      duration: '5',
+      chiefComplaint: '',
+      symptoms: '',
+      consultationFee: '',
+      paymentMethod: 'cash',
+    });
+    setSelectedPatient(null);
+    setSelectedDoctor(null);
+    setCurrentStep(1);
+    setPaymentStatus('idle');
+    setPaymentError(null);
+    setPaymentVerified(false);
+  };
+
   // --- UI Logic ---
   const STEPS = [
-    { number: 1, title: 'Patient Information', icon: User },
-    { number: 2, title: 'Doctor & Clinic', icon: Stethoscope },
-    { number: 3, title: 'Schedule Appointment', icon: CalendarIcon },
-    { number: 4, title: 'Consultation Details', icon: FileText },
+    { number: 1, title: 'Patient', icon: User },
+    { number: 2, title: 'Doctor', icon: Stethoscope },
+    { number: 3, title: 'Schedule', icon: CalendarIcon },
+    { number: 4, title: 'Details', icon: FileText },
+    { number: 5, title: 'Payment', icon: CreditCard },
   ];
 
   const nextStep = () => setCurrentStep(s => Math.min(s + 1, STEPS.length));
@@ -622,7 +733,7 @@ const NewConsultationPage = ({ onClose, assignedClinicId }: { onClose: () => voi
   const canProceedToNext = () => {
     switch (currentStep) {
       case 1: return !!selectedPatient;
-      case 2: return !!selectedDoctor; // Removed clinic check since we use default
+      case 2: return !!selectedDoctor;
       case 3: return !!formData.consultationDate && !!formData.selectedSlot;
       case 4: return formData.chiefComplaint.trim() !== '';
       default: return false;
@@ -631,24 +742,34 @@ const NewConsultationPage = ({ onClose, assignedClinicId }: { onClose: () => voi
 
   const renderStepContent = () => {
     const stepProps = {
-        formData, handleInputChange, handlePatientSelect, handleDoctorSelect,
-        patientSearch, setPatientSearch, doctorSearch, setDoctorSearch,
-        patientOptions, doctorOptions,
-        selectedPatient, setSelectedPatient, selectedDoctor, setSelectedDoctor, selectedClinic,
-        doctorSlots, slotLoading,
-        // Pagination props
-        patientHasMore, loadingMorePatients, loadMorePatients,
-        doctorHasMore, loadingMoreDoctors, loadMoreDoctors,
-        // Search loading state
-        searchingPatients,
+      formData, handleInputChange, handlePatientSelect, handleDoctorSelect,
+      patientSearch, setPatientSearch, doctorSearch, setDoctorSearch,
+      patientOptions, doctorOptions,
+      selectedPatient, setSelectedPatient, selectedDoctor, setSelectedDoctor, selectedClinic,
+      doctorSlots, slotLoading,
+      // Pagination props
+      patientHasMore, loadingMorePatients, loadMorePatients,
+      doctorHasMore, loadingMoreDoctors, loadMoreDoctors,
+      // Search loading state
+      searchingPatients,
     };
-    
+
     return (
       <div key={currentStep} className="animate-in fade-in-50 slide-in-from-bottom-5 duration-500">
         {currentStep === 1 && renderStep1(stepProps)}
         {currentStep === 2 && renderStep2(stepProps)}
         {currentStep === 3 && renderStep3({ ...stepProps, isDatePopoverOpen, setIsDatePopoverOpen })}
         {currentStep === 4 && renderStep4(stepProps)}
+        {currentStep === 5 && renderStep5({
+          formData,
+          createdConsultation,
+          paymentStatus,
+          paymentError,
+          paymentVerified,
+          selectedPatient,
+          triggerRazorpayPayment,
+          resetForm,
+        })}
       </div>
     );
   };
@@ -695,7 +816,7 @@ const NewConsultationPage = ({ onClose, assignedClinicId }: { onClose: () => voi
             <DialogHeader>
               <DialogTitle className="text-center">Payment Receipt</DialogTitle>
             </DialogHeader>
-            
+
             <div className="space-y-4">
               {/* Receipt Header */}
               <div className="text-center border-b pb-4">
@@ -703,7 +824,7 @@ const NewConsultationPage = ({ onClose, assignedClinicId }: { onClose: () => voi
                 <p className="text-sm text-gray-600">Consultation Receipt</p>
                 <p className="text-xs text-gray-500 mt-1">Receipt #: {generatedReceipt.receipt_number}</p>
               </div>
-              
+
               {/* Receipt Details */}
               <div className="space-y-3">
                 <div className="flex justify-between">
@@ -732,16 +853,15 @@ const NewConsultationPage = ({ onClose, assignedClinicId }: { onClose: () => voi
                 </div>
                 <div className="flex justify-between">
                   <span className="text-sm text-gray-600">Status:</span>
-                  <span className={`text-sm font-medium px-2 py-1 rounded-full ${
-                    generatedReceipt.payment_status === 'paid' 
-                      ? 'bg-green-100 text-green-800' 
+                  <span className={`text-sm font-medium px-2 py-1 rounded-full ${generatedReceipt.payment_status === 'paid'
+                      ? 'bg-green-100 text-green-800'
                       : 'bg-yellow-100 text-yellow-800'
-                  }`}>
+                    }`}>
                     {generatedReceipt.payment_status === 'paid' ? 'Paid' : 'Pending'}
                   </span>
                 </div>
               </div>
-              
+
               {/* Amount */}
               <div className="border-t pt-4">
                 <div className="flex justify-between items-center">
@@ -749,7 +869,7 @@ const NewConsultationPage = ({ onClose, assignedClinicId }: { onClose: () => voi
                   <span className="text-xl font-bold text-green-600">{generatedReceipt.formatted_amount}</span>
                 </div>
               </div>
-              
+
               {/* Footer */}
               <div className="text-center text-xs text-gray-500 border-t pt-4">
                 <p>Issued by: {generatedReceipt.issued_by_name}</p>
@@ -757,10 +877,10 @@ const NewConsultationPage = ({ onClose, assignedClinicId }: { onClose: () => voi
                 <p className="mt-2">Thank you for choosing Sushrusa E-Clinic!</p>
               </div>
             </div>
-            
+
             <DialogFooter className="flex gap-2">
               {meetingLink && createdConsultation?.consultation_type === 'video_call' && (
-                <Button 
+                <Button
                   onClick={() => {
                     window.open(meetingLink, '_blank', 'noopener,noreferrer');
                   }}
@@ -770,8 +890,8 @@ const NewConsultationPage = ({ onClose, assignedClinicId }: { onClose: () => voi
                   Join Meeting
                 </Button>
               )}
-              <Button 
-                variant="outline" 
+              <Button
+                variant="outline"
                 onClick={() => {
                   setShowReceiptModal(false);
                   setGeneratedReceipt(null);
@@ -781,7 +901,7 @@ const NewConsultationPage = ({ onClose, assignedClinicId }: { onClose: () => voi
               >
                 Close
               </Button>
-              <Button 
+              <Button
                 onClick={() => {
                   // Print receipt
                   window.print();
@@ -825,7 +945,7 @@ const NewConsultationPage = ({ onClose, assignedClinicId }: { onClose: () => voi
                   Step {currentStep} of {STEPS.length}
                 </Badge>
               </div>
-              
+
               {/* Compact Stepper */}
               <div className="mt-4">
                 <div className="flex items-center space-x-2">
@@ -836,8 +956,8 @@ const NewConsultationPage = ({ onClose, assignedClinicId }: { onClose: () => voi
                           className={cn(
                             "flex h-6 w-6 items-center justify-center rounded-full text-xs font-medium transition-all",
                             currentStep > step.number ? "bg-green-500 text-white" :
-                            currentStep === step.number ? "bg-blue-500 text-white" :
-                            "bg-gray-200 text-gray-600"
+                              currentStep === step.number ? "bg-blue-500 text-white" :
+                                "bg-gray-200 text-gray-600"
                           )}
                         >
                           {currentStep > step.number ? <CheckCircle className="h-3 w-3" /> : step.number}
@@ -857,7 +977,7 @@ const NewConsultationPage = ({ onClose, assignedClinicId }: { onClose: () => voi
                 </div>
               </div>
             </CardHeader>
-            
+
             <CardContent className="pt-0">
               <form onSubmit={handleSubmit}>
                 <div className="min-h-[300px]">
@@ -865,51 +985,63 @@ const NewConsultationPage = ({ onClose, assignedClinicId }: { onClose: () => voi
                 </div>
 
                 {/* Compact Navigation */}
-                <div className="flex items-center justify-between pt-6 border-t border-gray-200">
-                  <Button 
-                    type="button" 
-                    variant="outline" 
-                    size="sm"
-                    onClick={prevStep} 
-                    disabled={currentStep === 1}
-                    className="text-sm"
-                  >
-                    <ArrowLeft className="w-4 h-4 mr-1" />
-                    Previous
-                  </Button>
-                  
-                  {currentStep < STEPS.length ? (
-                    <Button 
-                      type="button" 
+                {currentStep < 5 && (
+                  <div className="flex items-center justify-between pt-6 border-t border-gray-200">
+                    <Button
+                      type="button"
+                      variant="outline"
                       size="sm"
-                      onClick={nextStep} 
-                      disabled={!canProceedToNext()}
+                      onClick={prevStep}
+                      disabled={currentStep === 1}
                       className="text-sm"
                     >
-                      Next
-                      <ArrowRight className="w-4 h-4 ml-1" />
+                      <ArrowLeft className="w-4 h-4 mr-1" />
+                      Previous
                     </Button>
-                  ) : (
-                    <Button 
-                      type="submit" 
-                      size="sm"
-                      disabled={isSubmitting || !canProceedToNext()}
-                      className="text-sm"
-                    >
-                      {isSubmitting ? (
-                        <>
-                          <div className="animate-spin rounded-full h-3 w-3 border-2 border-white/50 border-t-white mr-2"></div>
-                          Creating...
-                        </>
-                      ) : (
-                        <>
-                          <Plus className="w-4 h-4 mr-1" />
-                          Create Consultation
-                        </>
-                      )}
-                    </Button>
-                  )}
-                </div>
+
+                    {currentStep < 4 ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        onClick={nextStep}
+                        disabled={!canProceedToNext()}
+                        className="text-sm bg-emerald-600 hover:bg-emerald-700 text-white"
+                      >
+                        Next
+                        <ArrowRight className="w-4 h-4 ml-1" />
+                      </Button>
+                    ) : (
+                      <Button
+                        type="submit"
+                        size="sm"
+                        disabled={isSubmitting || !canProceedToNext()}
+                        className={cn(
+                          "text-sm text-white",
+                          formData.paymentMethod === 'cash'
+                            ? 'bg-green-600 hover:bg-green-700'
+                            : 'bg-[#E17726] hover:bg-[#c9651e]'
+                        )}
+                      >
+                        {isSubmitting ? (
+                          <>
+                            <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+                            Creating...
+                          </>
+                        ) : formData.paymentMethod === 'cash' ? (
+                          <>
+                            <Banknote className="w-4 h-4 mr-1" />
+                            Create & Mark Paid
+                          </>
+                        ) : (
+                          <>
+                            <CreditCard className="w-4 h-4 mr-1" />
+                            Create & Pay Online
+                          </>
+                        )}
+                      </Button>
+                    )}
+                  </div>
+                )}
               </form>
             </CardContent>
           </Card>
@@ -953,9 +1085,9 @@ const renderStep1 = ({ patientSearch, setPatientSearch, patientOptions, handlePa
           {patientOptions.length > 0 ? (
             <div className="divide-y divide-gray-200">
               {patientOptions.map((p: PatientProfile) => (
-                <div 
-                  key={p.id} 
-                  onClick={() => handlePatientSelect(p)} 
+                <div
+                  key={p.id}
+                  onClick={() => handlePatientSelect(p)}
                   className="flex items-center justify-between p-3 hover:bg-gray-50 cursor-pointer transition-colors"
                 >
                   <div className="flex items-center space-x-3">
@@ -982,7 +1114,7 @@ const renderStep1 = ({ patientSearch, setPatientSearch, patientOptions, handlePa
             </div>
           )}
         </div>
-        
+
         {/* Load More Patients Button */}
         {patientHasMore && !patientSearch && (
           <div className="mt-2 text-center">
@@ -1022,13 +1154,13 @@ const renderStep1 = ({ patientSearch, setPatientSearch, patientOptions, handlePa
               <p className="text-xs text-green-600">{selectedPatient.user_phone}</p>
             </div>
           </div>
-          <Button 
-            variant="ghost" 
-            size="sm" 
-            onClick={() => { 
-              setSelectedPatient(null); 
-              setPatientSearch(''); 
-              setFormData((p:any) => ({...p, patientId: ''}))
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => {
+              setSelectedPatient(null);
+              setPatientSearch('');
+              setFormData((p: any) => ({ ...p, patientId: '' }))
             }}
             className="text-green-700 hover:text-green-800 hover:bg-green-100"
           >
@@ -1067,9 +1199,9 @@ const renderStep2 = ({ doctorSearch, setDoctorSearch, doctorOptions, handleDocto
           {doctorOptions.length > 0 ? (
             <div className="divide-y divide-gray-200">
               {doctorOptions.map((d: DoctorProfile) => (
-                <div 
-                  key={d.user} 
-                  onClick={() => handleDoctorSelect(d)} 
+                <div
+                  key={d.user}
+                  onClick={() => handleDoctorSelect(d)}
                   className="flex items-center justify-between p-3 hover:bg-gray-50 cursor-pointer transition-colors"
                 >
                   <div className="flex items-center space-x-3">
@@ -1099,7 +1231,7 @@ const renderStep2 = ({ doctorSearch, setDoctorSearch, doctorOptions, handleDocto
             </div>
           )}
         </div>
-        
+
         {/* Load More Doctors Button */}
         {doctorHasMore && !doctorSearch && (
           <div className="mt-2 text-center">
@@ -1142,13 +1274,13 @@ const renderStep2 = ({ doctorSearch, setDoctorSearch, doctorOptions, handleDocto
               </p>
             </div>
           </div>
-          <Button 
-            variant="ghost" 
-            size="sm" 
-            onClick={() => { 
-              setSelectedDoctor(null); 
-              setDoctorSearch(''); 
-              setFormData((p:any) => ({...p, doctorId: ''}))
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => {
+              setSelectedDoctor(null);
+              setDoctorSearch('');
+              setFormData((p: any) => ({ ...p, doctorId: '' }))
             }}
             className="text-green-700 hover:text-green-800 hover:bg-green-100"
           >
@@ -1167,8 +1299,8 @@ const renderStep3 = ({ formData, handleInputChange, doctorSlots, slotLoading, is
       <label className="block text-sm font-medium text-gray-700 mb-2">Select Date</label>
       <Popover open={isDatePopoverOpen} onOpenChange={setIsDatePopoverOpen}>
         <PopoverTrigger asChild>
-          <Button 
-            variant="outline" 
+          <Button
+            variant="outline"
             className={cn(
               "w-full h-9 justify-start text-left text-sm border border-gray-300",
               !formData.consultationDate && "text-gray-500"
@@ -1179,12 +1311,12 @@ const renderStep3 = ({ formData, handleInputChange, doctorSlots, slotLoading, is
           </Button>
         </PopoverTrigger>
         <PopoverContent className="w-auto p-0">
-          <Calendar 
-            mode="single" 
-            selected={formData.consultationDate} 
-            onSelect={(d: any) => { handleInputChange('consultationDate', d); setIsDatePopoverOpen(false); }} 
-            disabled={(date) => date < new Date(new Date().setHours(0,0,0,0))} 
-            initialFocus 
+          <Calendar
+            mode="single"
+            selected={formData.consultationDate}
+            onSelect={(d: any) => { handleInputChange('consultationDate', d); setIsDatePopoverOpen(false); }}
+            disabled={(date) => date < new Date(new Date().setHours(0, 0, 0, 0))}
+            initialFocus
           />
         </PopoverContent>
       </Popover>
@@ -1200,7 +1332,7 @@ const renderStep3 = ({ formData, handleInputChange, doctorSlots, slotLoading, is
           </span>
         )}
       </div>
-      
+
       {slotLoading ? (
         <div className="flex items-center justify-center h-32 border border-gray-200 rounded-lg bg-gray-50">
           <div className="flex items-center space-x-2 text-gray-500">
@@ -1213,23 +1345,23 @@ const renderStep3 = ({ formData, handleInputChange, doctorSlots, slotLoading, is
           <div className="grid grid-cols-4 gap-2 max-h-40 overflow-y-auto border border-gray-200 rounded-lg p-2">
             {doctorSlots.map((slot: DoctorSlotFrontend, index: number) => (
               <div key={index} className="relative group">
-                <button 
-                  type="button" 
-                  onClick={() => slot.isAvailable ? handleInputChange('selectedSlot', slot) : null} 
+                <button
+                  type="button"
+                  onClick={() => slot.isAvailable ? handleInputChange('selectedSlot', slot) : null}
                   disabled={!slot.isAvailable}
                   className={cn(
                     "w-full rounded-md p-2 text-center text-sm font-medium transition-all duration-200 border relative",
-                    slot.isAvailable && formData.selectedSlot?.startTime === slot.startTime 
-                      ? "bg-blue-500 text-white border-blue-500 shadow-sm" 
+                    slot.isAvailable && formData.selectedSlot?.startTime === slot.startTime
+                      ? "bg-blue-500 text-white border-blue-500 shadow-sm"
                       : slot.isAvailable
-                      ? "bg-white border-gray-200 hover:border-blue-300 hover:bg-blue-50"
-                      : "bg-gray-100 border-gray-300 text-gray-500 cursor-not-allowed"
+                        ? "bg-white border-gray-200 hover:border-blue-300 hover:bg-blue-50"
+                        : "bg-gray-100 border-gray-300 text-gray-500 cursor-not-allowed"
                   )}
-                  title={!slot.isAvailable && slot.booked_in_different_clinic 
-                    ? `Already booked in ${slot.booked_in_clinic}` 
-                    : !slot.isAvailable 
-                    ? 'Already booked' 
-                    : ''}
+                  title={!slot.isAvailable && slot.booked_in_different_clinic
+                    ? `Already booked in ${slot.booked_in_clinic}`
+                    : !slot.isAvailable
+                      ? 'Already booked'
+                      : ''}
                 >
                   {slot.isAvailable ? (
                     slot.startTime
@@ -1267,13 +1399,13 @@ const renderStep3 = ({ formData, handleInputChange, doctorSlots, slotLoading, is
         </>
       ) : formData.consultationDate ? (
         <div className="flex flex-col items-center justify-center h-32 border border-gray-200 rounded-lg bg-gray-50 text-gray-500">
-          <Clock className="w-6 h-6 mb-2"/>
+          <Clock className="w-6 h-6 mb-2" />
           <p className="text-sm font-medium">No slots available</p>
           <p className="text-xs">Please select another date</p>
         </div>
       ) : (
         <div className="flex flex-col items-center justify-center h-32 border border-gray-200 rounded-lg bg-gray-50 text-gray-500">
-          <CalendarIcon className="w-6 h-6 mb-2"/>
+          <CalendarIcon className="w-6 h-6 mb-2" />
           <p className="text-sm font-medium">Select a date first</p>
           <p className="text-xs">Available slots will appear here</p>
         </div>
@@ -1325,25 +1457,25 @@ const renderStep4 = ({ formData, handleInputChange }: any) => (
     {/* Symptoms */}
     <div>
       <label className="block text-sm font-medium text-gray-700 mb-2">Symptoms (Optional)</label>
-      <Textarea 
+      <Textarea
         placeholder="Describe symptoms in detail..."
-        value={formData.symptoms} 
-        onChange={(e) => handleInputChange('symptoms', e.target.value)} 
-        className="min-h-[80px] text-sm border border-gray-300 resize-none" 
+        value={formData.symptoms}
+        onChange={(e) => handleInputChange('symptoms', e.target.value)}
+        className="min-h-[80px] text-sm border border-gray-300 resize-none"
       />
     </div>
 
     {/* Fee and Duration */}
     <div className="grid grid-cols-2 gap-4">
       <div>
-        <label className="block text-sm font-medium text-gray-700 mb-2">Consultation Fee</label>
+        <label className="block text-sm font-medium text-gray-700 mb-2">Consultation Fee (₹)</label>
         <div className="relative">
           <DollarSign className="absolute left-3 top-1/2 transform -translate-y-1/2 h-4 w-4 text-gray-400" />
           <Input
             type="number"
             value={formData.consultationFee}
             disabled
-            className="pl-10 h-9 text-sm bg-gray-50"
+            className="pl-10 h-9 text-sm bg-gray-50 font-semibold"
           />
         </div>
       </div>
@@ -1357,42 +1489,6 @@ const renderStep4 = ({ formData, handleInputChange }: any) => (
             className="pl-10 h-9 text-sm bg-gray-50"
           />
         </div>
-      </div>
-    </div>
-    
-    {/* Payment Method and Status */}
-    <div className="grid grid-cols-2 gap-4">
-      <div>
-        <label className="block text-sm font-medium text-gray-700 mb-2">Payment Method</label>
-        <Select value={formData.paymentMethod} onValueChange={(value) => handleInputChange('paymentMethod', value)}>
-          <SelectTrigger className="w-full h-9 text-sm border border-gray-300">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="cash">Cash</SelectItem>
-            <SelectItem value="online">Online Payment</SelectItem>
-            <SelectItem value="card">Card</SelectItem>
-            <SelectItem value="upi">UPI</SelectItem>
-          </SelectContent>
-        </Select>
-      </div>
-      <div>
-        <label className="block text-sm font-medium text-gray-700 mb-2">Payment Status</label>
-        <div className="h-9 flex items-center px-3 bg-gray-50 border border-gray-200 rounded-md">
-          <Badge 
-            variant="outline" 
-            className={`text-xs ${
-              formData.paymentMethod === 'cash' 
-                ? 'bg-green-100 text-green-800 border-green-200' 
-                : 'bg-yellow-100 text-yellow-800 border-yellow-200'
-            }`}
-          >
-            {formData.paymentMethod === 'cash' ? 'Completed' : 'Pending'}
-          </Badge>
-        </div>
-        {formData.paymentMethod === 'cash' && (
-          <p className="text-xs text-green-600 mt-1">Payment will be marked as completed</p>
-        )}
       </div>
     </div>
 
@@ -1411,29 +1507,249 @@ const renderStep4 = ({ formData, handleInputChange }: any) => (
       </Select>
     </div>
 
-    {/* Summary */}
+    {/* Payment Method Selection - Full width, prominent */}
+    <div>
+      <label className="block text-sm font-semibold text-gray-800 mb-3">Payment Method *</label>
+      <div className="grid grid-cols-2 gap-3">
+        {[
+          { value: 'cash', label: 'Cash', icon: Banknote, color: 'green', desc: 'Mark as paid instantly' },
+          { value: 'online', label: 'Online (Razorpay)', icon: CreditCard, color: 'purple', desc: 'UPI / Card / Net Banking' },
+        ].map(({ value, label, icon: Icon, color, desc }) => (
+          <button
+            key={value}
+            type="button"
+            onClick={() => handleInputChange('paymentMethod', value)}
+            className={cn(
+              'flex flex-col items-center justify-center p-4 rounded-xl border-2 transition-all duration-200 text-center cursor-pointer',
+              formData.paymentMethod === value
+                ? color === 'green'
+                  ? 'border-green-500 bg-green-50 shadow-md'
+                  : 'border-purple-500 bg-purple-50 shadow-md'
+                : 'border-gray-200 bg-white hover:border-gray-300 hover:bg-gray-50'
+            )}
+          >
+            <Icon className={cn(
+              'w-7 h-7 mb-2',
+              formData.paymentMethod === value
+                ? color === 'green' ? 'text-green-600' : 'text-purple-600'
+                : 'text-gray-400'
+            )} />
+            <span className={cn(
+              'text-sm font-semibold',
+              formData.paymentMethod === value
+                ? color === 'green' ? 'text-green-800' : 'text-purple-800'
+                : 'text-gray-600'
+            )}>{label}</span>
+            <span className={cn(
+              'text-xs mt-0.5',
+              formData.paymentMethod === value
+                ? color === 'green' ? 'text-green-600' : 'text-purple-500'
+                : 'text-gray-400'
+            )}>{desc}</span>
+          </button>
+        ))}
+      </div>
+    </div>
+
+    {/* Dynamic info box based on payment method */}
+    {formData.paymentMethod === 'cash' ? (
+      <div className="flex items-start gap-3 p-3 bg-green-50 border border-green-200 rounded-lg">
+        <Banknote className="w-5 h-5 text-green-600 mt-0.5 shrink-0" />
+        <div>
+          <p className="text-sm font-medium text-green-800">Cash Payment</p>
+          <p className="text-xs text-green-700 mt-0.5">Consultation will be marked as <strong>Paid</strong> immediately and a receipt will be generated.</p>
+        </div>
+      </div>
+    ) : (
+      <div className="flex items-start gap-3 p-3 bg-purple-50 border border-purple-200 rounded-lg">
+        <ShieldCheck className="w-5 h-5 text-purple-600 mt-0.5 shrink-0" />
+        <div>
+          <p className="text-sm font-medium text-purple-800">Online Payment via Razorpay</p>
+          <p className="text-xs text-purple-700 mt-0.5">Razorpay payment portal will open after scheduling. Supports UPI, Credit/Debit Card, Net Banking, and Wallets. Amount: <strong>₹{formData.consultationFee}</strong></p>
+        </div>
+      </div>
+    )}
+
+    {/* Final Summary */}
     <div className="bg-gray-50 border border-gray-200 rounded-lg p-4">
-      <h4 className="text-sm font-medium text-gray-700 mb-2">Consultation Summary</h4>
-      <div className="space-y-1 text-xs text-gray-600">
+      <h4 className="text-sm font-semibold text-gray-800 mb-3 flex items-center gap-2">
+        <FileText className="w-4 h-4 text-[#E17726]" />
+        Consultation Summary
+      </h4>
+      <div className="space-y-1.5 text-xs text-gray-600">
         <div className="flex justify-between">
           <span>Type:</span>
-          <span className="capitalize">{formData.consultationType?.replace('_', ' ')}</span>
+          <span className="font-medium capitalize">{formData.consultationType?.replace('_', ' ')}</span>
         </div>
         <div className="flex justify-between">
           <span>Fee:</span>
-          <span>${formData.consultationFee}</span>
+          <span className="font-semibold text-green-700">₹{formData.consultationFee}</span>
         </div>
         <div className="flex justify-between">
           <span>Duration:</span>
-          <span>{formData.duration} minutes</span>
+          <span className="font-medium">{formData.duration} minutes</span>
         </div>
         <div className="flex justify-between">
           <span>Payment:</span>
-          <span className="capitalize">{formData.paymentMethod}</span>
+          <span className={cn(
+            'font-medium px-1.5 py-0.5 rounded-full text-[10px]',
+            formData.paymentMethod === 'cash'
+              ? 'bg-green-100 text-green-800'
+              : 'bg-purple-100 text-purple-800'
+          )}>
+            {formData.paymentMethod === 'cash' ? 'Cash (Paid)' : 'Online (Razorpay)'}
+          </span>
         </div>
       </div>
     </div>
   </div>
 );
+
+// Step 5: Payment Processing / Status
+const renderStep5 = ({ formData, createdConsultation, paymentStatus, paymentError, paymentVerified, selectedPatient, triggerRazorpayPayment, resetForm }: any) => {
+  const fee = parseFloat(formData.consultationFee) || 0;
+
+  const statusConfig: Record<PaymentStatus, { icon: React.ReactNode; title: string; subtitle: string; color: string; bgColor: string }> = {
+    idle: {
+      icon: <CreditCard className="w-12 h-12" />,
+      title: 'Ready to Process Payment',
+      subtitle: 'Click "Pay Now" to open the Razorpay payment gateway.',
+      color: 'text-blue-600',
+      bgColor: 'bg-blue-50 border-blue-200',
+    },
+    loading: {
+      icon: <Loader2 className="w-12 h-12 animate-spin" />,
+      title: 'Preparing Payment...',
+      subtitle: 'Setting up your payment. Please wait.',
+      color: 'text-blue-600',
+      bgColor: 'bg-blue-50 border-blue-200',
+    },
+    popup: {
+      icon: <Smartphone className="w-12 h-12" />,
+      title: 'Payment Portal Open',
+      subtitle: 'Complete the payment in the Razorpay popup window.',
+      color: 'text-indigo-600',
+      bgColor: 'bg-indigo-50 border-indigo-200',
+    },
+    verifying: {
+      icon: <ShieldCheck className="w-12 h-12 animate-pulse" />,
+      title: 'Verifying Payment...',
+      subtitle: 'Please wait while we confirm your payment with our server.',
+      color: 'text-amber-600',
+      bgColor: 'bg-amber-50 border-amber-200',
+    },
+    success: {
+      icon: <CheckCircle className="w-12 h-12" />,
+      title: 'Payment Successful!',
+      subtitle: 'Consultation confirmed and payment recorded.',
+      color: 'text-emerald-600',
+      bgColor: 'bg-emerald-50 border-emerald-200',
+    },
+    failed: {
+      icon: <AlertCircle className="w-12 h-12" />,
+      title: 'Payment Failed',
+      subtitle: 'There was an issue processing your payment.',
+      color: 'text-red-600',
+      bgColor: 'bg-red-50 border-red-200',
+    },
+    cancelled: {
+      icon: <AlertCircle className="w-12 h-12" />,
+      title: 'Payment Cancelled',
+      subtitle: 'The payment was cancelled. Consultation is created but payment is pending.',
+      color: 'text-orange-600',
+      bgColor: 'bg-orange-50 border-orange-200',
+    },
+  };
+
+  const config = statusConfig[paymentStatus as PaymentStatus] || statusConfig.idle;
+
+  return (
+    <div className="space-y-6 py-2">
+      {/* Payment Status Card */}
+      <div className={cn('flex flex-col items-center justify-center p-8 rounded-2xl border-2 text-center', config.bgColor)}>
+        <div className={cn('mb-4', config.color)}>
+          {config.icon}
+        </div>
+        <h3 className={cn('text-lg font-bold mb-1', config.color)}>{config.title}</h3>
+        <p className="text-sm text-gray-600">{config.subtitle}</p>
+      </div>
+
+      {/* Consultation & Amount Info */}
+      {createdConsultation && (
+        <div className="bg-white border border-gray-200 rounded-xl p-4 space-y-3">
+          <h4 className="text-sm font-semibold text-gray-800 border-b pb-2">Consultation Details</h4>
+          <div className="grid grid-cols-2 gap-2 text-xs">
+            <div>
+              <span className="text-gray-500">Patient</span>
+              <p className="font-medium text-gray-800">{createdConsultation.patient_name}</p>
+            </div>
+            <div>
+              <span className="text-gray-500">Doctor</span>
+              <p className="font-medium text-gray-800">{createdConsultation.doctor_name}</p>
+            </div>
+            <div>
+              <span className="text-gray-500">Date & Time</span>
+              <p className="font-medium text-gray-800">{createdConsultation.scheduled_date} {createdConsultation.scheduled_time}</p>
+            </div>
+            <div>
+              <span className="text-gray-500">Amount</span>
+              <p className="font-bold text-emerald-700 text-sm">₹{fee.toFixed(2)}</p>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Error message */}
+      {paymentError && (
+        <div className="flex items-start gap-3 p-3 bg-red-50 border border-red-200 rounded-lg">
+          <AlertCircle className="w-5 h-5 text-red-500 shrink-0 mt-0.5" />
+          <p className="text-sm text-red-700">{paymentError}</p>
+        </div>
+      )}
+
+      {/* Action Buttons */}
+      <div className="space-y-3">
+        {/* Retry / Pay Now */}
+        {(paymentStatus === 'idle' || paymentStatus === 'failed' || paymentStatus === 'cancelled') && (
+          <Button
+            className="w-full h-12 text-base font-semibold bg-[#E17726] hover:bg-[#c9651e] text-white rounded-xl shadow-md hover:shadow-lg transition-all"
+            onClick={() => triggerRazorpayPayment(createdConsultation)}
+          >
+            <CreditCard className="w-5 h-5 mr-2" />
+            {paymentStatus === 'idle' ? `Pay Now — ₹${fee.toFixed(2)}` : `Retry Payment — ₹${fee.toFixed(2)}`}
+          </Button>
+        )}
+
+        {/* Success — go to consultations */}
+        {paymentStatus === 'success' && (
+          <Button
+            className="w-full h-12 text-base font-semibold bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl"
+            onClick={resetForm}
+          >
+            <CheckCircle className="w-5 h-5 mr-2" />
+            Done — View Consultations
+          </Button>
+        )}
+
+        {/* Skip payment (for cancelled/failed — consultation still exists) */}
+        {(paymentStatus === 'failed' || paymentStatus === 'cancelled') && (
+          <Button
+            variant="outline"
+            className="w-full h-10 text-sm border-gray-300 text-gray-600"
+            onClick={resetForm}
+          >
+            Skip Payment (Mark as Pending)
+          </Button>
+        )}
+      </div>
+
+      {/* Security note */}
+      <div className="flex items-center justify-center gap-2 text-xs text-gray-400">
+        <ShieldCheck className="w-4 h-4" />
+        <span>Secured by Razorpay — 256-bit SSL encrypted</span>
+      </div>
+    </div>
+  );
+};
 
 export default NewConsultationPage;

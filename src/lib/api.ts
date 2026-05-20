@@ -8,48 +8,65 @@ export const extractErrorMessage = (error: unknown): string => {
   console.log('Error object:', error);
   
   // If it's an axios error with response data
-  if (error.response && error.response.data) {
-    const responseData = error.response.data;
-    
-    // Handle Django REST Framework validation errors
-    if (responseData.admin && Array.isArray(responseData.admin)) {
-      return responseData.admin[0]; // Return first admin error
+  if (error.response) {
+    // Handle specific HTTP status codes
+    if (error.response.status === 401) {
+      return 'Your session has expired. Please log in again to save your changes.';
     }
     
-    // Handle field-specific errors
-    if (typeof responseData === 'object') {
-      const fieldErrors = Object.entries(responseData)
-        .filter(([key, value]) => Array.isArray(value) && value.length > 0)
-        .map(([key, value]) => `${key}: ${(value as string[])[0]}`)
-        .join(', ');
+    if (error.response.status === 403) {
+      return 'You do not have permission to perform this action.';
+    }
+
+    if (error.response.data) {
+      const responseData = error.response.data;
       
-      if (fieldErrors) {
-        return fieldErrors;
+      // Handle Django REST Framework validation errors
+      if (responseData.admin && Array.isArray(responseData.admin)) {
+        return responseData.admin[0]; // Return first admin error
       }
-    }
-    
-    // Handle general error message
-    if (responseData.message) {
-      return responseData.message;
-    }
-    
-    // Handle non-field error
-    if (responseData.error) {
-      return responseData.error;
-    }
-    
-    // Handle string error
-    if (typeof responseData === 'string') {
-      return responseData;
+      
+      // Handle field-specific errors
+      if (typeof responseData === 'object') {
+        const fieldErrors = Object.entries(responseData)
+          .filter(([key, value]) => Array.isArray(value) && value.length > 0)
+          .map(([key, value]) => `${key}: ${(value as string[])[0]}`)
+          .join(', ');
+        
+        if (fieldErrors) {
+          return fieldErrors;
+        }
+      }
+      
+      if (responseData.error && typeof responseData.error === 'object') {
+        // Handle Razorpay specific error structure
+        if (responseData.error.detail?.error?.description) {
+          return responseData.error.detail.error.description;
+        }
+        if (responseData.error.message) {
+          return responseData.error.message;
+        }
+      }
+      
+      // Handle general error message
+      if (responseData.message) {
+        return responseData.message;
+      }
+      
+      // Handle non-field error
+      if (responseData.error && typeof responseData.error === 'string') {
+        return responseData.error;
+      }
     }
   }
   
   // Handle network errors
-  if (error.message) {
-    if (error.message.includes('Network Error')) {
+  if (error && typeof error === 'object' && 'message' in error) {
+    const err = error as { message: string };
+    if (err.message.includes('Network Error')) {
       return 'Network error. Please check your connection.';
     }
-    return error.message;
+    return err.message;
   }
   
   // Default error message
@@ -818,7 +835,7 @@ export const patientApi = {
 
   // Update consultation
   updateConsultation: async (consultationId: string, consultationData: Partial<Consultation>): Promise<Consultation> => {
-    const response = await api.put<ApiResponse<Consultation>>(`/api/consultations/${consultationId}/`, consultationData);
+    const response = await api.patch<ApiResponse<Consultation>>(`/api/consultations/${consultationId}/`, consultationData);
     return response.data.data;
   },
 
@@ -2269,19 +2286,8 @@ export const adminConsultationApi = {
   },
 
   // Update consultation
-  updateConsultation: async (consultationId: string, consultationData: Partial<{
-    patient: string | number;
-    doctor: string | number;
-    consultation_type: string;
-    scheduled_date: string;
-    scheduled_time: string;
-    duration: number | string;
-    chief_complaint: string;
-    symptoms: string;
-    consultation_fee: number | string;
-    status: string;
-  }>): Promise<Consultation> => {
-    const response = await api.put<ApiResponse<Consultation>>(`/api/consultations/${consultationId}/`, consultationData);
+  updateConsultation: async (consultationId: string, consultationData: Partial<Consultation>): Promise<Consultation> => {
+    const response = await api.patch<ApiResponse<Consultation>>(`/api/consultations/${consultationId}/`, consultationData);
     return response.data.data;
   },
 
